@@ -14,7 +14,8 @@
 # requires that BIND gives every rank its own cores: with THREADBIND=none the variables
 # are not set (otherwise all ranks would bind their threads to the same cores).
 # environment: MPIRUN (default "mpirun"), BIND (launcher options, @NT@ = threads per
-# rank, as for run-e2e.sh), THREADBIND, CORES, TLIST, BUILDS, SCALE, ACC
+# rank, as for run-e2e.sh), THREADBIND, CORES, TLIST, BUILDS, SCALE, ACC, RUNDIR
+# (folder for logs and results in <work-folder>, default large-runs)
 # output columns: build cores layout rep looptime pair kspace comm fft3dtime
 #                 gflops3d gflops1d
 work=$(cd "$1" && pwd)
@@ -27,7 +28,7 @@ builds=${BUILDS:-"d-plain d-simd d-thr d-st s-plain s-simd s-thr s-st d-kk s-kk"
 read -r sx sy sz <<< "${SCALE:-2 2 2}"
 acc=${ACC:-1e-5}
 threadbind=${THREADBIND:-close}
-run=$work/large-runs
+run=$work/${RUNDIR:-large-runs}
 mkdir -p "$run/logs"
 cd "$run" || exit 1
 ln -sf "$work/src-large/bench/data.rhodo" .
@@ -43,7 +44,7 @@ for rep in $(seq 1 "$reps"); do
       [ $((c % nt)) -eq 0 ] && [ "$nt" -le "$c" ] || continue
       np=$((c / nt))
       for b in $builds; do
-        case $b in *-thr | *-st) [ "$nt" -gt 1 ] || continue ;; esac
+        case $b in *-thr | *-st | *-stp) [ "$nt" -gt 1 ] || continue ;; esac
         case $b in
           *-kk) sf="-k on t $nt -sf kk -pk kokkos newton on neigh half" ;;
           *) sf=""; [ "$nt" -gt 1 ] && sf="-sf omp -pk omp $nt" ;;

@@ -116,6 +116,30 @@ over ranks), 3d FFT time (with communication), 3d and 1d FFT rate in Gflop/s.
 Results: `W/work/large-runs/results-<hostname>.txt`.  Cleanup adds
 `git -C R worktree remove --force W/work/src-large`.
 
+## Part 4: threaded packing/unpacking between the 1d FFTs (after part 3)
+
+PR commit 8990e1e133 adds OpenMP threads to the packing and unpacking of the data
+between the 1d FFTs (remap.cpp), which ran on one thread per MPI rank.  Part 4 builds
+d-stp and s-stp (= d-st and s-st of that commit) and runs them next to the part 3
+builds d-plain, d-st, s-plain, s-st, d-kk, now also with one rank per node or socket
+using all cores as threads.  The kit must be the updated one (commit given in the
+message; build-large.sh then knows BASE, SRC and the -stp builds, run-large.sh RUNDIR).
+
+    git -C R fetch https://github.com/akohlmey/lammps.git update-kissfft
+    git -C R rev-parse FETCH_HEAD          # must print 8990e1e13377b224b14a8a33a3f94dd9efda8ffe
+    BASE=8990e1e13377b224b14a8a33a3f94dd9efda8ffe SRC=src-pack BUILDS="d-stp s-stp" \
+      W/kissfft-kit/large/build-large.sh R W/work
+
+Expected: `d-stp: FFT precision = double;FFT library = KISS with threads and SIMD` and
+the same with single for s-stp.  Then, with MPIRUN and BIND as for part 3:
+
+    RUNDIR=pack-runs BUILDS="d-plain d-st d-stp s-plain s-st s-stp d-kk" \
+      TLIST="1 2 4 8 16 20 32 40 64" MPIRUN=... BIND="..." \
+      W/kissfft-kit/large/run-large.sh W/work 3
+
+Results: `W/work/pack-runs/results-<hostname>.txt`.  Cleanup adds
+`git -C R worktree remove --force W/work/src-pack`.
+
 ## Return the results
 
 Send the text of all result files to the session "lammps-claude" (SendMessage), split
@@ -130,4 +154,5 @@ plus the four "FFT library" lines of part 2 and any notes (load, clock profile, 
     git -C R worktree remove --force W/work/src-dev
     git -C R worktree remove --force W/work/src-new
     git -C R worktree remove --force W/work/src-large
+    git -C R worktree remove --force W/work/src-pack
     rm -rf W
