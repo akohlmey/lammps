@@ -23,8 +23,89 @@
 
 #include "pack.h"
 
+// with the threaded KISS FFT, the data is also packed and unpacked with OpenMP threads
+
+#if defined(FFT_KISS_THREADS) && defined(_OPENMP)
+#define LMP_REMAP_THREADS
+#include <omp.h>
+#endif
+
 #define MIN(A,B) ((A) < (B) ? (A) : (B))
 #define MAX(A,B) ((A) > (B) ? (A) : (B))
+
+/* ----------------------------------------------------------------------
+   call a pack or unpack function for one message, with OpenMP threads
+     if the threaded KISS FFT is used and the message is large enough
+   the slow index is split into one contiguous block per thread
+   a block that starts at slow index lo starts in the contiguous buffer at
+     lo * nmid * nfast (times nqty for permuted unpacks, where nfast
+     counts elements and not values)
+   and in the strided data array at
+     lo * nstride_plane (no permutation), lo * nstride_line (permute = 1),
+     or lo * nqty (permute = 2)
+   different slow indices access different values in both arrays
+------------------------------------------------------------------------- */
+
+#include <cstdio>
+// TEST-ONLY VARIANT (not for the PR): environment controls
+//   LMP_REMAP_MODE   bitmask of threaded copies: 1 = pack for sends, 2 = unpack of
+//                    received messages, 4 = pack + unpack of the self copy (default 7)
+//   LMP_REMAP_MINMSG minimum # of values of a message to use threads (default 0)
+//   LMP_REMAP_BLOCK  minimum # of values per thread (default 4096)
+//   LMP_REMAP_INFO   print the plan geometry of ranks 0 and 1 when a plan is created
+extern double lmp_remap_times[5];
+extern int lmp_in_fft3d;
+#define LMP_RSTAMP(i) if (lmp_in_fft3d) { double _t = MPI_Wtime(); lmp_remap_times[i] += _t - _t0; _t0 = _t; }
+static int remap_mode = -1, remap_minmsg = 0, remap_block = 4096;
+static void remap_env()
+{
+  if (remap_mode >= 0) return;
+  const char *s;
+  remap_mode = 7;
+  if ((s = getenv("LMP_REMAP_MODE"))) remap_mode = atoi(s);
+  if ((s = getenv("LMP_REMAP_MINMSG"))) remap_minmsg = atoi(s);
+  if ((s = getenv("LMP_REMAP_BLOCK"))) remap_block = atoi(s);
+}
+
+static void remap_copy(void (*copy)(FFT_SCALAR *, FFT_SCALAR *, struct pack_plan_3d *),
+                       FFT_SCALAR *from, FFT_SCALAR *to, struct pack_plan_3d *pplan,
+                       int permute, int unpack, int kind)
+{
+#if defined(LMP_REMAP_THREADS)
+  remap_env();
+  const int nslow = pplan->nslow;
+  const size_t per_slow = (size_t) pplan->nmid * pplan->nfast * (permute ? pplan->nqty : 1);
+  const size_t nvalues = per_slow * nslow;
+
+  int nblock = omp_in_parallel() ? 1 : omp_get_max_threads();
+  if (!(remap_mode & kind) || nvalues < (size_t) remap_minmsg) nblock = 1;
+  nblock = MIN(nblock, nslow);
+  if ((size_t) nblock * remap_block > nvalues) nblock = (int) (nvalues / remap_block);
+
+  if (nblock > 1) {
+    size_t stride;
+    if (permute == 0) stride = pplan->nstride_plane;
+    else if (permute == 1) stride = pplan->nstride_line;
+    else stride = pplan->nqty;
+
+#pragma omp parallel for num_threads(nblock) schedule(static)
+    for (int iblock = 0; iblock < nblock; iblock++) {
+      const int lo = (int) (((size_t) nslow * iblock) / nblock);
+      const int hi = (int) (((size_t) nslow * (iblock + 1)) / nblock);
+      struct pack_plan_3d bplan = *pplan;
+      bplan.nslow = hi - lo;
+      if (unpack) copy(from + lo * per_slow, to + lo * stride, &bplan);
+      else copy(from + lo * stride, to + lo * per_slow, &bplan);
+    }
+    return;
+  }
+#else
+  (void) permute;
+  (void) unpack;
+  (void) kind;
+#endif
+  copy(from, to, pplan);
+}
 
 /* ----------------------------------------------------------------------
    Data layout for 3d remaps:
@@ -78,6 +159,7 @@ void remap_3d(FFT_SCALAR *in, FFT_SCALAR *out, FFT_SCALAR *buf, remap_plan_3d *p
 
   if (!plan->usecollective) {
     int i,isend,irecv;
+    double _t0 = MPI_Wtime();
 
     for (irecv = 0; irecv < plan->nrecv; irecv++) {
       MPI_Irecv(&scratch[plan->recv_bufloc[irecv]],plan->recv_size[irecv],
@@ -90,14 +172,15 @@ void remap_3d(FFT_SCALAR *in, FFT_SCALAR *out, FFT_SCALAR *buf, remap_plan_3d *p
     for (isend = 0; isend < plan->nsend; isend++) {
       int in_offset = plan->send_offset[isend];
       if (plan->usenonblocking) {
-        plan->pack(&in[in_offset],
-                  &plan->sendbuf[plan->send_bufloc[isend]],
-                  &plan->packplan[isend]);
+        remap_copy(plan->pack,&in[in_offset],
+                   &plan->sendbuf[plan->send_bufloc[isend]],
+                   &plan->packplan[isend],0,0,1);
       } else {
-        plan->pack(&in[in_offset],
-                  plan->sendbuf,
-                  &plan->packplan[isend]);
+        remap_copy(plan->pack,&in[in_offset],
+                   plan->sendbuf,
+                   &plan->packplan[isend],0,0,1);
       }
+      LMP_RSTAMP(0);
 
       if (plan->usenonblocking) {
         MPI_Isend(plan->sendbuf + plan->send_bufloc[isend],plan->send_size[isend],MPI_FFT_SCALAR,
@@ -106,6 +189,7 @@ void remap_3d(FFT_SCALAR *in, FFT_SCALAR *out, FFT_SCALAR *buf, remap_plan_3d *p
         MPI_Send(plan->sendbuf,plan->send_size[isend],MPI_FFT_SCALAR,
                 plan->send_proc[isend],0,plan->comm);
       }
+      LMP_RSTAMP(1);
     }
 
     // copy in -> scratch -> out for self data
@@ -118,23 +202,26 @@ void remap_3d(FFT_SCALAR *in, FFT_SCALAR *out, FFT_SCALAR *buf, remap_plan_3d *p
       int scratch_offset = plan->recv_bufloc[irecv];
       int out_offset = plan->recv_offset[irecv];
 
-      plan->pack(&in[in_offset],
+      remap_copy(plan->pack,&in[in_offset],
                  &scratch[scratch_offset],
-                 &plan->packplan[isend]);
-      plan->unpack(&scratch[scratch_offset],
-                   &out[out_offset],&plan->unpackplan[irecv]);
+                 &plan->packplan[isend],0,0,4);
+      remap_copy(plan->unpack,&scratch[scratch_offset],
+                 &out[out_offset],&plan->unpackplan[irecv],plan->permute,1,4);
+      LMP_RSTAMP(2);
     }
 
     // unpack all messages from scratch -> out
 
     for (i = 0; i < plan->nrecv; i++) {
       MPI_Waitany(plan->nrecv,plan->request,&irecv,MPI_STATUS_IGNORE);
+      LMP_RSTAMP(3);
 
       int scratch_offset = plan->recv_bufloc[irecv];
       int out_offset = plan->recv_offset[irecv];
 
-      plan->unpack(&scratch[scratch_offset],
-                   &out[out_offset],&plan->unpackplan[irecv]);
+      remap_copy(plan->unpack,&scratch[scratch_offset],
+                 &out[out_offset],&plan->unpackplan[irecv],plan->permute,1,2);
+      LMP_RSTAMP(4);
     }
 
     if (plan->usenonblocking && plan->nsend) {
@@ -154,9 +241,9 @@ void remap_3d(FFT_SCALAR *in, FFT_SCALAR *out, FFT_SCALAR *buf, remap_plan_3d *p
         if (isend == plan->selfcommringloc && plan->self) {
           numpacked++;
         } else if (plan->sendcnts[isend]) {
-          plan->pack(&in[plan->send_offset[numpacked]],
-                      &plan->sendbuf[plan->sdispls[isend]],
-                      &plan->packplan[numpacked]);
+          remap_copy(plan->pack,&in[plan->send_offset[numpacked]],
+                     &plan->sendbuf[plan->sdispls[isend]],
+                     &plan->packplan[numpacked],0,0,1);
           numpacked++;
         }
       }
@@ -166,12 +253,12 @@ void remap_3d(FFT_SCALAR *in, FFT_SCALAR *out, FFT_SCALAR *buf, remap_plan_3d *p
                     plan->rdispls, MPI_FFT_SCALAR, plan->comm);
 
       if (plan->self) {
-        plan->pack(&in[plan->send_offset[plan->selfnsendloc]],
+        remap_copy(plan->pack,&in[plan->send_offset[plan->selfnsendloc]],
                    &plan->sendbuf[plan->sdispls[plan->selfcommringloc]],
-                   &plan->packplan[plan->selfnsendloc]);
-        plan->unpack(&plan->sendbuf[plan->sdispls[plan->selfcommringloc]],
-                     &out[plan->recv_offset[plan->selfnrecvloc]],
-                     &plan->unpackplan[plan->selfnrecvloc]);
+                   &plan->packplan[plan->selfnsendloc],0,0,4);
+        remap_copy(plan->unpack,&plan->sendbuf[plan->sdispls[plan->selfcommringloc]],
+                   &out[plan->recv_offset[plan->selfnrecvloc]],
+                   &plan->unpackplan[plan->selfnrecvloc],plan->permute,1,4);
       }
 
       // unpack the data from the recv buffer into out
@@ -181,9 +268,9 @@ void remap_3d(FFT_SCALAR *in, FFT_SCALAR *out, FFT_SCALAR *buf, remap_plan_3d *p
         if (irecv == plan->selfcommringloc && plan->self) {
           numpacked++;
         } else if (plan->rcvcnts[irecv]) {
-          plan->unpack(&scratch[plan->rdispls[irecv]],
-                       &out[plan->recv_offset[numpacked]],
-                       &plan->unpackplan[numpacked]);
+          remap_copy(plan->unpack,&scratch[plan->rdispls[irecv]],
+                     &out[plan->recv_offset[numpacked]],
+                     &plan->unpackplan[numpacked],plan->permute,1,2);
           numpacked++;
         }
       }
@@ -244,6 +331,7 @@ remap_plan_3d *remap_3d_create_plan(
   } catch (std::bad_alloc &) {
     return nullptr;
   }
+  plan->permute = permute;
 
   // store parameters in local data structs
 
@@ -788,6 +876,30 @@ remap_plan_3d *remap_3d_create_plan(
   free(inarray);
   free(outarray);
 
+  // TEST-ONLY: print the plan geometry of ranks 0 and 1
+
+  if (getenv("LMP_REMAP_INFO") && (me < 2)) {
+    int nt = 1;
+#if defined(LMP_REMAP_THREADS)
+    nt = omp_get_max_threads();
+#endif
+    fprintf(stderr,"REMAPINFO rank %d nprocs %d permute %d nsend %d nrecv %d self %d nthreads %d\n",
+            me,nprocs,permute,plan->nsend,plan->nrecv,plan->self,nt);
+    for (int i = 0; i < plan->nsend + plan->self; i++) {
+      struct pack_plan_3d *p = &plan->packplan[i];
+      fprintf(stderr,"REMAPINFO   %s %2d fast %5d mid %4d slow %4d values %8ld line %6d plane %8d\n",
+              (i < plan->nsend) ? "send" : "self", i, p->nfast, p->nmid, p->nslow,
+              (long) p->nfast * p->nmid * p->nslow, p->nstride_line, p->nstride_plane);
+    }
+    for (int i = 0; i < plan->nrecv + plan->self; i++) {
+      struct pack_plan_3d *p = &plan->unpackplan[i];
+      fprintf(stderr,"REMAPINFO   %s %2d fast %5d mid %4d slow %4d values %8ld line %6d plane %8d\n",
+              (i < plan->nrecv) ? "recv" : "rslf", i, p->nfast, p->nmid, p->nslow,
+              (long) p->nfast * p->nmid * p->nslow * (permute ? p->nqty : 1), p->nstride_line,
+              p->nstride_plane);
+    }
+  }
+
   // return pointer to plan
 
   return plan;
@@ -852,7 +964,7 @@ remap_plan_3d::remap_plan_3d(int _usecollective, int _usenonblocking) :
 {
   usecollective = _usecollective;
   usenonblocking = _usenonblocking;
-  nrecv = nsend = self = memory = commringlen = 0;
+  nrecv = nsend = self = memory = permute = commringlen = 0;
   selfcommringloc = selfnsendloc = selfnrecvloc = -1;
   comm = MPI_COMM_NULL;
 }

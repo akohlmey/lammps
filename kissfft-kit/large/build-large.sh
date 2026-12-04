@@ -11,6 +11,8 @@
 #                              double and single precision FFTs
 #   d-stp s-stp                like d-st and s-st (meant for a newer commit, e.g.
 #                              with threaded packing of the data between the 1d FFTs)
+#   d-stx s-stx                like d-st and s-st (meant for the TEST-ONLY remap
+#                              variant of the kit commit, see remap/run-remap.sh)
 # BUILDS="..." selects a subset; BASE=<commit> and SRC=<folder name> build another
 # commit in another worktree (default: the commit below in src-large).
 set -e
@@ -35,7 +37,7 @@ for b in $builds; do
     *-plain) opts="$opts -D PKG_OPENMP=on" ;;
     *-simd) opts="$opts -D PKG_OPENMP=on -D FFT_KISS_SIMD=on" ;;
     *-thr) opts="$opts -D PKG_OPENMP=on -D FFT_KISS_THREADS=on" ;;
-    *-st | *-stp) opts="$opts -D PKG_OPENMP=on -D FFT_KISS_SIMD=on -D FFT_KISS_THREADS=on" ;;
+    *-st | *-stp | *-stx) opts="$opts -D PKG_OPENMP=on -D FFT_KISS_SIMD=on -D FFT_KISS_THREADS=on" ;;
     *-kk) opts="$opts -C $src/cmake/presets/kokkos-openmp.cmake -D FFT_KOKKOS=KISS" ;;
     *) echo "unknown build $b"; exit 1 ;;
   esac

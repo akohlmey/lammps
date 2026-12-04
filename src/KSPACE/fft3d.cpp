@@ -27,6 +27,14 @@
 
 #include <cstdlib>
 #include <cmath>
+#include <cstdio>
+
+// TEST-ONLY timers (LMP_REMAP_TIMING): remap and 1d FFT stages of fft_3d
+double lmp_fft_times[8] = {0,0,0,0,0,0,0,0};
+double lmp_remap_times[5] = {0,0,0,0,0};
+int lmp_in_fft3d = 0;
+long lmp_fft_count = 0;
+#define LMP_TSTAMP(i) { double _t = MPI_Wtime(); lmp_fft_times[i] += _t - _t0; _t0 = _t; }
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -86,6 +94,10 @@ void fft_3d(FFT_DATA *in, FFT_DATA *out, int flag, struct fft_plan_3d *plan)
   // nothing to do for other FFTs
 #endif
 
+  double _t0 = MPI_Wtime();
+  lmp_in_fft3d = 1;
+  lmp_fft_count++;
+
   // pre-remap to prepare for 1st FFTs if needed
   // copy = loc for remap result
 
@@ -98,6 +110,7 @@ void fft_3d(FFT_DATA *in, FFT_DATA *out, int flag, struct fft_plan_3d *plan)
   }
   else
     data = in;
+  LMP_TSTAMP(0);
 
   // 1d FFTs along fast axis
 
@@ -113,17 +126,13 @@ void fft_3d(FFT_DATA *in, FFT_DATA *out, int flag, struct fft_plan_3d *plan)
     theplan=plan->plan_fast_backward;
   FFTW_API(execute_dft)(theplan,data,data);
 #else
-  int total = plan->total1;
-  int length = plan->length1;
-
   if (flag == 1)
-    for (int offset = 0; offset < total; offset += length)
-      kiss_fft(plan->cfg_fast_forward,&data[offset],&data[offset]);
+    kiss_fft_many(plan->cfg_fast_forward,data,plan->total1);
   else
-    for (int offset = 0; offset < total; offset += length)
-      kiss_fft(plan->cfg_fast_backward,&data[offset],&data[offset]);
+    kiss_fft_many(plan->cfg_fast_backward,data,plan->total1);
 #endif
 
+  LMP_TSTAMP(1);
   // 1st mid-remap to prepare for 2nd FFTs
   // copy = loc for remap result
 
@@ -132,6 +141,7 @@ void fft_3d(FFT_DATA *in, FFT_DATA *out, int flag, struct fft_plan_3d *plan)
   remap_3d((FFT_SCALAR *) data, (FFT_SCALAR *) copy,
            (FFT_SCALAR *) plan->scratch, plan->mid1_plan);
   data = copy;
+  LMP_TSTAMP(2);
 
   // 1d FFTs along mid axis
 
@@ -147,17 +157,13 @@ void fft_3d(FFT_DATA *in, FFT_DATA *out, int flag, struct fft_plan_3d *plan)
     theplan=plan->plan_mid_backward;
   FFTW_API(execute_dft)(theplan,data,data);
 #else
-  total = plan->total2;
-  length = plan->length2;
-
   if (flag == 1)
-    for (int offset = 0; offset < total; offset += length)
-      kiss_fft(plan->cfg_mid_forward,&data[offset],&data[offset]);
+    kiss_fft_many(plan->cfg_mid_forward,data,plan->total2);
   else
-    for (int offset = 0; offset < total; offset += length)
-      kiss_fft(plan->cfg_mid_backward,&data[offset],&data[offset]);
+    kiss_fft_many(plan->cfg_mid_backward,data,plan->total2);
 #endif
 
+  LMP_TSTAMP(3);
   // 2nd mid-remap to prepare for 3rd FFTs
   // copy = loc for remap result
 
@@ -166,6 +172,7 @@ void fft_3d(FFT_DATA *in, FFT_DATA *out, int flag, struct fft_plan_3d *plan)
   remap_3d((FFT_SCALAR *) data, (FFT_SCALAR *) copy,
            (FFT_SCALAR *) plan->scratch, plan->mid2_plan);
   data = copy;
+  LMP_TSTAMP(4);
 
   // 1d FFTs along slow axis
 
@@ -181,23 +188,21 @@ void fft_3d(FFT_DATA *in, FFT_DATA *out, int flag, struct fft_plan_3d *plan)
     theplan=plan->plan_slow_backward;
   FFTW_API(execute_dft)(theplan,data,data);
 #else
-  total = plan->total3;
-  length = plan->length3;
-
   if (flag == 1)
-    for (int offset = 0; offset < total; offset += length)
-      kiss_fft(plan->cfg_slow_forward,&data[offset],&data[offset]);
+    kiss_fft_many(plan->cfg_slow_forward,data,plan->total3);
   else
-    for (int offset = 0; offset < total; offset += length)
-      kiss_fft(plan->cfg_slow_backward,&data[offset],&data[offset]);
+    kiss_fft_many(plan->cfg_slow_backward,data,plan->total3);
 #endif
 
+  LMP_TSTAMP(5);
   // post-remap to put data in output format if needed
   // destination is always out
 
   if (plan->post_plan)
     remap_3d((FFT_SCALAR *) data, (FFT_SCALAR *) out,
              (FFT_SCALAR *) plan->scratch, plan->post_plan);
+  LMP_TSTAMP(6);
+  lmp_in_fft3d = 0;
 
   // scaling if required
 
@@ -220,6 +225,7 @@ void fft_3d(FFT_DATA *in, FFT_DATA *out, int flag, struct fft_plan_3d *plan)
 #endif
     }
   }
+  LMP_TSTAMP(7);
 }
 
 /* ----------------------------------------------------------------------
@@ -586,6 +592,10 @@ struct fft_plan_3d *fft_3d_create_plan(
     plan->cfg_slow_backward = kiss_fft_alloc(nslow,1,nullptr,nullptr);
   }
 
+  if (!plan->cfg_fast_forward || !plan->cfg_fast_backward || !plan->cfg_mid_forward ||
+      !plan->cfg_mid_backward || !plan->cfg_slow_forward || !plan->cfg_slow_backward)
+    return nullptr;
+
 #endif
 
   if (scaled == 0)
@@ -606,6 +616,16 @@ struct fft_plan_3d *fft_3d_create_plan(
 
 void fft_3d_destroy_plan(struct fft_plan_3d *plan)
 {
+  if (getenv("LMP_REMAP_TIMING")) {
+    int me;
+    MPI_Comm_rank(MPI_COMM_WORLD,&me);
+    fprintf(stderr,"FFTTIME rank %d nfft %ld pre %.4f fft1 %.4f mid1 %.4f fft2 %.4f mid2 %.4f "
+            "fft3 %.4f post %.4f scale %.4f | pack %.4f send %.4f self %.4f wait %.4f unpack %.4f\n",
+            me,lmp_fft_count,lmp_fft_times[0],lmp_fft_times[1],lmp_fft_times[2],lmp_fft_times[3],
+            lmp_fft_times[4],lmp_fft_times[5],lmp_fft_times[6],lmp_fft_times[7],
+            lmp_remap_times[0],lmp_remap_times[1],lmp_remap_times[2],lmp_remap_times[3],
+            lmp_remap_times[4]);
+  }
   if (plan->pre_plan) remap_3d_destroy_plan(plan->pre_plan);
   if (plan->mid1_plan) remap_3d_destroy_plan(plan->mid1_plan);
   if (plan->mid2_plan) remap_3d_destroy_plan(plan->mid2_plan);
@@ -781,19 +801,13 @@ void fft_1d_only(FFT_DATA *data, int nsize, int flag, struct fft_plan_3d *plan)
   FFTW_API(execute_dft)(theplan,data,data);
 #else
   if (flag == 1) {
-    for (int offset = 0; offset < total1; offset += length1)
-      kiss_fft(plan->cfg_fast_forward,&data[offset],&data[offset]);
-    for (int offset = 0; offset < total2; offset += length2)
-      kiss_fft(plan->cfg_mid_forward,&data[offset],&data[offset]);
-    for (int offset = 0; offset < total3; offset += length3)
-      kiss_fft(plan->cfg_slow_forward,&data[offset],&data[offset]);
+    kiss_fft_many(plan->cfg_fast_forward,data,total1);
+    kiss_fft_many(plan->cfg_mid_forward,data,total2);
+    kiss_fft_many(plan->cfg_slow_forward,data,total3);
   } else {
-    for (int offset = 0; offset < total1; offset += length1)
-      kiss_fft(plan->cfg_fast_backward,&data[offset],&data[offset]);
-    for (int offset = 0; offset < total2; offset += length2)
-      kiss_fft(plan->cfg_mid_backward,&data[offset],&data[offset]);
-    for (int offset = 0; offset < total3; offset += length3)
-      kiss_fft(plan->cfg_slow_backward,&data[offset],&data[offset]);
+    kiss_fft_many(plan->cfg_fast_backward,data,total1);
+    kiss_fft_many(plan->cfg_mid_backward,data,total2);
+    kiss_fft_many(plan->cfg_slow_backward,data,total3);
   }
 #endif
 
