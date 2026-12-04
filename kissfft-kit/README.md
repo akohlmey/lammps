@@ -89,6 +89,33 @@ accuracy 1e-4 or 1e-6), repetition, loop time, Kspace time, 3d FFT time from
 `kspace_modify fftbench yes`, and the 1d FFT rate in Gflop/s.  The builds alternate
 within each repetition.  Results: `W/work/e2e-runs/results-<hostname>.txt`.
 
+## Part 3: large system, MPI x OpenMP layouts, single precision, KOKKOS (after part 2)
+
+Rhodopsin replicated 2x2x2 (256000 atoms), PPPM accuracy 1e-5, `kspace_modify fftbench
+yes`, on half and on all physical cores, with every layout of MPI ranks x OpenMP threads
+(1, 2, 4, 8, 16 threads per rank where they divide the number of cores).  Ten builds of
+the PR branch update-kissfft (commit 837f26671b, which includes the KOKKOS KISS FFT
+fix), all with the gcc-opt preset: KISS FFT plain, SIMD, threads, SIMD + threads, each
+in double (d-...) and single (s-...) precision, and KOKKOS with the OpenMP back end and
+KISS FFT in double and single precision (d-kk, s-kk).  The kit must be the updated one
+(commit given in the message; it has the folder `kissfft-kit/large/`).
+
+    git -C R fetch https://github.com/akohlmey/lammps.git update-kissfft
+    git -C R rev-parse FETCH_HEAD          # must print 837f26671bfa5704b328bc6533afe99e0d557b50
+    W/kissfft-kit/large/build-large.sh R W/work
+
+Expected: ten lines like `d-st: FFT precision = double;FFT library = KISS with threads
+and SIMD` and `s-kk: FFT precision = single;FFT library = KISS;KOKKOS FFT library = KISS`.
+Then, with MPIRUN and BIND as for part 2 (they give every rank its own cores, so the
+script also binds the OpenMP threads; with a launcher that does not, set THREADBIND=none):
+
+    MPIRUN=... BIND="..." W/kissfft-kit/large/run-large.sh W/work 3
+
+Output columns: build, cores, layout, repetition, loop time, Pair, Kspace, Comm (average
+over ranks), 3d FFT time (with communication), 3d and 1d FFT rate in Gflop/s.
+Results: `W/work/large-runs/results-<hostname>.txt`.  Cleanup adds
+`git -C R worktree remove --force W/work/src-large`.
+
 ## Return the results
 
 Send the text of all result files to the session "lammps-claude" (SendMessage), split
@@ -102,4 +129,5 @@ plus the four "FFT library" lines of part 2 and any notes (load, clock profile, 
 
     git -C R worktree remove --force W/work/src-dev
     git -C R worktree remove --force W/work/src-new
+    git -C R worktree remove --force W/work/src-large
     rm -rf W
